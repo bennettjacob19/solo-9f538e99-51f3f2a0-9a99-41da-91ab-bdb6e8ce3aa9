@@ -65,8 +65,11 @@ class WearLevelEngine:
             self.blocks: list[Block] = []
             self.events: list[dict[str, Any]] = []
             self.last_migration: dict[str, Any] | None = None
+            self.last_cleanup: dict[str, Any] | None = None
             self.last_threshold = 20
             self.total_moved = 0
+            self.total_cleanup_moved = 0
+            self.total_cleanup_erased = 0
             self._write_seq = 0
             self._seed_blocks()
             self._log("系统", "info", "演练环境已初始化（10 个块 × 8 页）。")
@@ -166,6 +169,19 @@ class WearLevelEngine:
         )
         return pairs
 
+    def _reserved_block(self) -> Block | None:
+        """分配前检查：若只有一个空块符合冷数据搬移条件，则为搬移保留它。
+
+        判定沿用当前阈值（清理擦过块或搬移后更新的最小擦除次数差）。
+        冷数据搬移成功会消耗该空块、重置会恢复预置数据，保护随之解除。
+        """
+        targets: dict[str, Block] = {}
+        for pair in self.eligible_pairs(self.last_threshold):
+            targets[pair["target"].id] = pair["target"]
+        if len(targets) == 1:
+            return next(iter(targets.values()))
+        return None
+
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             block_rows = []
@@ -197,6 +213,7 @@ class WearLevelEngine:
 
             logical = self._logical_pages()
             pairs = self.eligible_pairs(self.last_threshold)
+            reserved = self._reserved_block()
             cold_free = sum(b.free_count() for b in self.blocks if b.pool == "cold")
             stats = {
                 "logical_count": len(logical),
@@ -209,6 +226,12 @@ class WearLevelEngine:
                 "last_moved": self.last_migration["pages_moved"]
                 if self.last_migration
                 else None,
+                "last_cleanup_moved": self.last_cleanup["moved_pages"]
+                if self.last_cleanup
+                else None,
+                "total_cleanup_moved": self.total_cleanup_moved,
+                "total_cleanup_erased": self.total_cleanup_erased,
+                "reserved_block": reserved.id if reserved else None,
             }
             return {
                 "blocks": block_rows,
@@ -227,14 +250,20 @@ class WearLevelEngine:
                 ],
                 "fault": dict(self.fault),
                 "last_migration": self.last_migration,
+                "last_cleanup": self.last_cleanup,
+                "reserved_block": reserved.id if reserved else None,
                 "events": list(reversed(self.events))[:30],
                 "threshold": self.last_threshold,
                 "block_size": BLOCK_SIZE,
             }
 
     # ------------------------------------------------------------------ 写入
-    def _allocate(self, pool: str) -> tuple[Block, int] | None:
-        """在指定池中找一个空闲物理页；必要时擦除零有效页块。"""
+    def _allocate(self, pool: str, reserved: Block | None = None) -> tuple[Block, int] | None:
+        """在指定池中找一个空闲物理页；必要时擦除零有效页块。
+
+        reserved 块（唯一符合冷数据搬移条件的空块）全程跳过：既不直接占用，
+        也不在回收路径上擦除，留给冷数据搬移。
+        """
         holders = [b for b in self.blocks if b.pool == pool]
         # 冷数据尽量放到高磨损块；普通数据使用低磨损块（这正是静态均衡腾挪的目的）。
         if pool == "cold":
@@ -242,11 +271,17 @@ class WearLevelEngine:
         else:
             holders.sort(key=lambda b: (b.erase_count, b.id))
         for b in holders:
+            if reserved and b.id == reserved.id:
+                continue
             for i, p in enumerate(b.pages):
                 if p is None:
                     return b, i
         # 没有空页：只能擦除“没有有效页”的同池块（其内容都已失效）。
-        reclaim = [b for b in holders if b.valid_count() == 0]
+        reclaim = [
+            b
+            for b in holders
+            if b.valid_count() == 0 and (not reserved or b.id != reserved.id)
+        ]
         if reclaim:
             victim = sorted(reclaim, key=lambda b: (b.erase_count, b.id))[0]
             self._erase(victim)
@@ -274,9 +309,19 @@ class WearLevelEngine:
 
             old = self.read(lpn)
             # 先确保新位置可用，避免分配失败时把旧映射提前作废。
-            allocated = self._allocate("cold" if cold else "normal")
+            pool = "cold" if cold else "normal"
+            reserved = self._reserved_block()
+            allocated = self._allocate(pool, reserved)
             if not allocated:
                 where = "冷数据池" if cold else "普通写入池"
+                if reserved and reserved.pool == pool:
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"{where}只剩保留给冷数据搬移的空块 {reserved.id}，写入被拒绝；"
+                            "请先执行冷数据搬移（或重置演练）。原数据、映射与擦除次数均未改变。"
+                        ),
+                    }
                 return {
                     "ok": False,
                     "error": f"{where}没有可用空页；请先执行冷数据搬移/重置演练。",
@@ -434,6 +479,153 @@ class WearLevelEngine:
     def _new_write_seq(self) -> int:
         self._write_seq += 1
         return self._write_seq
+
+    # ------------------------------------------------------------------ 清理
+    def _cleanup_targets(
+        self,
+        block: Block,
+        reserved: Block | None,
+    ) -> list[Block]:
+        """同池可接收搬出页的块：排除自身、仍含无效页的脏块和保留块。
+
+        已擦净的块不再含无效页，可以接收；残留块仍是脏块，不接收。
+        先填满已部分写入的块，尽量把整块空块留到最后；池内顺序与写入分配一致
+        （冷数据池高磨损优先，普通池低磨损优先）。
+        """
+        targets = []
+        for other in self.blocks:
+            if other.id == block.id or other.pool != block.pool:
+                continue
+            if other.obsolete_count() > 0:
+                continue
+            if reserved and other.id == reserved.id:
+                continue
+            if other.free_count() == 0:
+                continue
+            targets.append(other)
+        if block.pool == "cold":
+            targets.sort(key=lambda b: (b.is_empty(), -b.erase_count, b.id))
+        else:
+            targets.sort(key=lambda b: (b.is_empty(), b.erase_count, b.id))
+        return targets
+
+    def cleanup(self, threshold: int) -> dict[str, Any]:
+        """垃圾清理：按逻辑页号清除各块中的无效副本，保留当前版本。
+
+        含无效页的块在擦除前，须把全部有效页搬到同池其他块的空页
+        （内容与冷热类型照旧，各计一次物理写入）；同池空页不足
+        （不计保留给冷数据搬移的空块）时，该块保持原状并列入残留。
+        只要本次实际擦过块，就把 threshold 记为后续普通写入与搬移
+        沿用的最小擦除次数差。
+        """
+        with self.lock:
+            candidates = [b for b in self.blocks if b.obsolete_count() > 0]
+            if not candidates:
+                result = {
+                    "ok": True,
+                    "status": "none",
+                    "message": "各块都没有无效页，无需清理。",
+                    "threshold": threshold,
+                    "threshold_updated": False,
+                    "moved_pages": 0,
+                    "erased_blocks": [],
+                    "residual_blocks": [],
+                    "moves": [],
+                }
+                self.last_cleanup = result
+                self._log("无效页清理", "info", result["message"])
+                return result
+
+            reserved = self._reserved_block()
+            moves: list[dict[str, Any]] = []
+            erased: list[dict[str, Any]] = []
+            residual: list[str] = []
+
+            # 有效页少的块先清理：空页紧张时能让更多块被回收。
+            for block in sorted(candidates, key=lambda b: (b.valid_count(), b.id)):
+                need = block.valid_count()
+                targets = self._cleanup_targets(block, reserved)
+                spare = sum(t.free_count() for t in targets)
+                if need > 0 and spare < need:
+                    residual.append(block.id)
+                    self._log(
+                        "无效页清理",
+                        "warning",
+                        f"{block.id} 需搬出 {need} 个有效页，同池可用空页仅 {spare} 页，保持原状。",
+                    )
+                    continue
+                erase_before = block.erase_count
+                for page_idx, page in block.valid_pages():
+                    target = next(t for t in targets if t.free_count() > 0)
+                    free_page = next(i for i, p in enumerate(target.pages) if p is None)
+                    target.pages[free_page] = {
+                        "lpn": page["lpn"],
+                        "content": page["content"],
+                        "cold": page["cold"],
+                        "state": "valid",
+                        "write_seq": self._new_write_seq(),
+                    }
+                    moves.append(
+                        {
+                            "lpn": page["lpn"],
+                            "from": f"{block.id}/p{page_idx}",
+                            "to": f"{target.id}/p{free_page}",
+                        }
+                    )
+                self._erase(block)
+                erased.append(
+                    {"id": block.id, "erase_before": erase_before, "erase_after": block.erase_count}
+                )
+                self._log(
+                    "无效页清理",
+                    "info",
+                    f"{block.id} 搬出 {need} 个有效页后擦除（擦除 {erase_before}→{block.erase_count}）。",
+                )
+
+            threshold_updated = bool(erased)
+            if threshold_updated:
+                self.last_threshold = threshold
+            self.total_cleanup_moved += len(moves)
+            self.total_cleanup_erased += len(erased)
+
+            erased_text = "、".join(
+                f"{e['id']} {e['erase_before']}→{e['erase_after']}" for e in erased
+            )
+            parts = []
+            if erased:
+                parts.append(
+                    f"搬出 {len(moves)} 个有效页（本次多写 {len(moves)} 页），"
+                    f"擦除 {len(erased)} 块（{erased_text}）"
+                )
+            else:
+                parts.append("未擦除任何块")
+            if residual:
+                parts.append(f"残留 {len(residual)} 块（同池空页不足）：{'、'.join(residual)}")
+            else:
+                parts.append("无残留块")
+            if threshold_updated:
+                parts.append(f"后续普通写入与冷数据搬移沿用最小擦除次数差 {threshold}")
+            else:
+                parts.append(f"阈值未变（仍为 {self.last_threshold}）")
+            status = "partial" if residual else "success"
+            result = {
+                "ok": True,
+                "status": status,
+                "message": "清理" + ("部分完成：" if residual else "完成：") + "；".join(parts) + "。",
+                "threshold": threshold,
+                "threshold_updated": threshold_updated,
+                "moved_pages": len(moves),
+                "erased_blocks": erased,
+                "residual_blocks": residual,
+                "moves": moves,
+            }
+            self.last_cleanup = result
+            self._log(
+                "无效页清理",
+                "success" if not residual else "warning",
+                result["message"],
+            )
+            return result
 
     # ------------------------------------------------------------------ 日志
     def _log(self, action: str, level: str, detail: str) -> None:

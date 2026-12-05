@@ -186,7 +186,7 @@ class WearLevelFlowTest(unittest.TestCase):
         self.assertEqual(res.status_code, 400)
 
     def test_failed_allocation_keeps_old_mapping(self):
-        # 填满普通池的空闲页，直到不存在可擦除（零有效页）的块。
+        # 填满普通池的空闲页，直到只剩保留给冷数据搬移的空块。
         fills = 0
         lpn = 500
         while True:
@@ -196,17 +196,28 @@ class WearLevelFlowTest(unittest.TestCase):
             fills += 1
             lpn += 1
         self.assertGreater(fills, 0)
+        # 拒绝原因：唯一符合搬移条件的空块被保留，提示先搬移
+        self.assertIn("搬移", result["error"])
+        state = self.state()
+        reserved = state["reserved_block"]
+        self.assertIsNotNone(reserved)
         before = self.read(lpn - 1)
         blocked = self.write(lpn - 1, "无法分配时应保留旧页", cold=False)
         self.assertFalse(blocked["ok"])
+        self.assertIn("搬移", blocked["error"])
         after = self.read(lpn - 1)
         self.assertEqual((before["block"], before["page"]), (after["block"], after["page"]))
         self.assertEqual(after["content"], before["content"])
-        # 池中所有块都还有有效页，确实没有可擦除的车道
+        # 除保留块仍为空外，池中其他块都还有有效页，没有可擦除的车道
         state = self.state()
-        self.assertTrue(
-            all(b["valid"] > 0 for b in state["blocks"] if b["pool"] == "normal")
-        )
+        for b in state["blocks"]:
+            if b["pool"] != "normal":
+                continue
+            if b["id"] == reserved:
+                self.assertEqual(b["valid"], 0)
+                self.assertTrue(b["empty"])
+            else:
+                self.assertGreater(b["valid"], 0)
 
     def test_reset_restores_seed(self):
         self.write(1, "x", cold=True)

@@ -59,6 +59,19 @@
   </div>
 
   <section class="card">
+    <h2>3. 无效页清理</h2>
+    <p class="hint">覆盖写留下的无效副本仍占着物理页。清理按逻辑页号清除各块中的无效副本、保留当前版本：擦块前先把有效页搬到同池其他块的空页（内容与冷热类型不变，每页计一次物理写入）；同池空页不足（不计保留给搬移的空块）时，该块保持原状并列入残留。</p>
+    <div class="row">
+      <label for="gcThreshold">最小擦除次数差</label>
+      <input id="gcThreshold" type="number" min="0" max="255" value="20">
+      <button id="gcBtn">执行清理</button>
+      <span class="hint inline" id="reservedHint"></span>
+    </div>
+    <p class="hint">本次清理只要擦过块，该阈值即用于后续普通写入的空块保护与冷数据搬移；若分配前只剩一个空块符合搬移条件，则为搬移保留它，只能占用它时写入会被拒绝并提示先搬移。冷数据搬移成功或重置后解除保护。</p>
+    <div class="result" id="gcResult"></div>
+  </section>
+
+  <section class="card">
     <h2>物理块视图 <span class="hint inline">每块 {{ block_size }} 页 · 顺序追加写 · 擦除次数仅在擦块时 +1</span></h2>
     <div class="legend">
       <span><i class="cell valid cold"></i>有效冷数据</span>

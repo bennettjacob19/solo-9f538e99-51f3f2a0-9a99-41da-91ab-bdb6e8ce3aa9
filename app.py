@@ -76,6 +76,19 @@ def api_migrate():
     return jsonify(result), status
 
 
+@app.post("/api/cleanup")
+def api_cleanup():
+    payload = request.get_json(silent=True) or {}
+    try:
+        threshold = _as_int(payload.get("threshold"), "threshold")
+    except ValueError as exc:
+        return _json_error(str(exc))
+    if not 0 <= threshold <= 255:
+        return _json_error("最小擦除次数差应在 0–255 之间。")
+    result = engine.cleanup(threshold)
+    return jsonify(result)
+
+
 @app.post("/api/fault")
 def api_fault():
     payload = request.get_json(silent=True) or {}

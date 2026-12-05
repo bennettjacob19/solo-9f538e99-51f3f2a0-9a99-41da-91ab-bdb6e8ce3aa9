@@ -29,6 +29,9 @@ function renderStats(stats) {
     ["本次搬页数", stats.last_moved ?? "—"],
     ["累计搬页数", stats.total_moved],
     ["物理写入累计", stats.physical_writes],
+    ["本次清理多写页", stats.last_cleanup_moved ?? "—"],
+    ["累计清理擦块", stats.total_cleanup_erased],
+    ["保留给搬移", stats.reserved_block ?? "—"],
   ];
   box.innerHTML = items.map(([label, value]) =>
     `<div class="stat"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`
@@ -42,7 +45,7 @@ function pageTitle(p) {
   return `p${p.index} · ${kind}${cold} L${p.lpn}\n${p.content}\n写入序号 ${p.write_seq ?? "—"}`;
 }
 
-function renderBlocks(blocks, size) {
+function renderBlocks(blocks, size, reserved) {
   const box = document.getElementById("blocks");
   box.innerHTML = blocks.map((b) => {
     const pages = b.pages.map((p) => {
@@ -53,8 +56,11 @@ function renderBlocks(blocks, size) {
     const poolBadge = b.pool === "cold"
       ? `<span class="badge cold">冷数据池</span>`
       : `<span class="badge normal">普通池</span>`;
-    return `<div class="block ${b.pool === "cold" ? "cold-pool" : ""}">
-      <header><h3>${b.id}</h3>${poolBadge}</header>
+    const reservedBadge = b.id === reserved
+      ? `<span class="badge reserved">保留给搬移</span>`
+      : "";
+    return `<div class="block ${b.pool === "cold" ? "cold-pool" : ""}${b.id === reserved ? " reserved" : ""}">
+      <header><h3>${b.id}</h3>${poolBadge}${reservedBadge}</header>
       <div class="meta">${esc(b.note)}</div>
       <div class="pages">${pages}</div>
       <div class="meta" style="margin-top:8px">
@@ -102,27 +108,49 @@ function renderMigration(m) {
   setResult(document.getElementById("migrateResult"), m.message, kind);
 }
 
+function renderCleanup(c) {
+  if (!c) return;
+  const kind = c.status === "success" ? "ok" : "warn";
+  setResult(document.getElementById("gcResult"), c.message, kind);
+}
+
+function renderReserved(reserved) {
+  const el = document.getElementById("reservedHint");
+  el.textContent = reserved
+    ? `空块 ${reserved} 已保留给冷数据搬移，普通分配跳过它`
+    : "";
+}
+
 let state = null;
 
 async function refresh() {
   const res = await fetch("/api/state");
   state = await res.json();
   renderStats(state.stats);
-  renderBlocks(state.blocks, state.block_size);
+  renderBlocks(state.blocks, state.block_size, state.reserved_block);
   renderLogical(state.logical_pages);
   renderEvents(state.events);
   renderFault(state.fault);
+  renderReserved(state.reserved_block);
   if (!document.getElementById("threshold").dataset.touched) {
     document.getElementById("threshold").value = state.threshold;
   }
+  if (!document.getElementById("gcThreshold").dataset.touched) {
+    document.getElementById("gcThreshold").value = state.threshold;
+  }
   const migrateOut = document.getElementById("migrateResult");
   if (!migrateOut.textContent) renderMigration(state.last_migration);
+  const gcOut = document.getElementById("gcResult");
+  if (!gcOut.textContent) renderCleanup(state.last_cleanup);
   if (!document.getElementById("lpn").dataset.touched && state.logical_pages.length) {
     document.getElementById("lpn").value = state.logical_pages[0].lpn;
   }
 }
 
 document.getElementById("threshold").addEventListener("input", (e) => {
+  e.target.dataset.touched = "1";
+});
+document.getElementById("gcThreshold").addEventListener("input", (e) => {
   e.target.dataset.touched = "1";
 });
 document.getElementById("lpn").addEventListener("input", (e) => {
@@ -157,6 +185,14 @@ document.getElementById("retryBtn").addEventListener("click", async () => {
   const { data } = await jpost("/api/migrate", { threshold });
   const kind = data.ok ? "ok" : data.status === "none" ? "warn" : "err";
   setResult(document.getElementById("migrateResult"), (data.ok ? "已解除故障并重试：\n" : "重试：") + (data.message || data.error), kind);
+  await refresh();
+});
+
+document.getElementById("gcBtn").addEventListener("click", async () => {
+  const threshold = Number(document.getElementById("gcThreshold").value);
+  const { data } = await jpost("/api/cleanup", { threshold });
+  const kind = data.ok ? (data.status === "success" ? "ok" : "warn") : "err";
+  setResult(document.getElementById("gcResult"), data.message || data.error, kind);
   await refresh();
 });
 
@@ -195,8 +231,10 @@ document.getElementById("resetBtn").addEventListener("click", async () => {
   if (!confirm("重置演练并恢复预置的冷/热数据块？")) return;
   await jpost("/api/reset", {});
   document.getElementById("threshold").dataset.touched = "";
+  document.getElementById("gcThreshold").dataset.touched = "";
   document.getElementById("lpn").dataset.touched = "";
   document.getElementById("migrateResult").textContent = "";
+  document.getElementById("gcResult").textContent = "";
   document.getElementById("writeResult").textContent = "";
   await refresh();
 });

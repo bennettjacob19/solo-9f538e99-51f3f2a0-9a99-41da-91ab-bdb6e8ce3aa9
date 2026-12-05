@@ -87,6 +87,7 @@ button.ghost.danger { color: var(--red); border-color: var(--red); }
   background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
 }
 .block.cold-pool { border-color: #35638f; }
+.block.reserved { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber) inset; }
 .block header { all: unset; display: flex; justify-content: space-between; align-items: baseline; }
 .block h3 { margin: 0; font-size: 15px; }
 .block .meta { color: var(--muted); font-size: 12px; }
@@ -95,6 +96,7 @@ button.ghost.danger { color: var(--red); border-color: var(--red); }
 }
 .badge.cold { color: #8dc2ef; border-color: #35638f; }
 .badge.normal { color: var(--green); border-color: #2f6b52; }
+.badge.reserved { color: var(--amber); border-color: var(--amber); }
 .pages { display: flex; gap: 3px; margin-top: 8px; flex-wrap: wrap; }
 .page-cell {
   width: 24px; height: 24px; border-radius: 4px; border: 1px solid var(--line);
